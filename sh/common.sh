@@ -746,6 +746,39 @@ write_stats() {
     unset _ws_tmp _ws_kv
 }
 
+# Bind active Conscrypt APEX dirs inside a single PID's mount namespace.
+# Args: <pid> <primary_src> <fallback_src> <probe_filename> <apex_dirs_space_sep>
+_bind_apex_in_ns() {
+    _ba_pid="$1"
+    _ba_src="$2"
+    _ba_alt="$3"
+    _ba_probe="$4"
+    _ba_dirs="$5"
+    [ -n "$CMD_NSENTER" ] || { unset _ba_pid _ba_src _ba_alt _ba_probe _ba_dirs; return 1; }
+    [ -e "$PROC_DIR/$_ba_pid/ns/mnt" ] || { unset _ba_pid _ba_src _ba_alt _ba_probe _ba_dirs; return 1; }
+    # shellcheck disable=SC2086
+    $CMD_NSENTER --mount="$PROC_DIR/$_ba_pid/ns/mnt" -- /system/bin/sh -c '
+        src="$1"; alt="$2"; probe="$3"; shift 3
+        if [ -n "$probe" ] && [ ! -f "$src/$probe" ]; then
+            [ -f "$alt/$probe" ] && src="$alt" || exit 1
+        fi
+        for d in "$@"; do
+            [ -d "$d" ] || continue
+            i=0
+            while [ "$i" -lt 8 ] && grep -q " $d " /proc/self/mountinfo 2>/dev/null; do
+                grep " $d " /proc/self/mountinfo 2>/dev/null | grep -q " - tmpfs " || break
+                /system/bin/umount "$d" 2>/dev/null || umount "$d" 2>/dev/null || /system/bin/umount -l "$d" 2>/dev/null || umount -l "$d" 2>/dev/null || break
+                i=$((i + 1))
+            done
+            /system/bin/mount --bind "$src" "$d" 2>/dev/null || mount --bind "$src" "$d" 2>/dev/null || exit 1
+        done
+        exit 0
+    ' atuc "$_ba_src" "$_ba_alt" "$_ba_probe" $_ba_dirs 2>/dev/null
+    _ba_rc=$?
+    unset _ba_pid _ba_src _ba_alt _ba_probe _ba_dirs
+    return "$_ba_rc"
+}
+
 # Inject unified tmpfs store into /system/etc/security/cacerts AND (if present)
 # /apex/com.android.conscrypt[/ @ver]/cacerts across init, zygotes, and children.
 inject_certs() {
@@ -830,15 +863,15 @@ inject_certs() {
     # 2. If Conscrypt APEX exists (Android 14-17+), bind onto active APEX paths & all namespaces
     _ic_ns_ok=0
     _ic_ns_fail=0
+    _ic_sweep_ok=0
     if has_apex_conscrypt; then
         _ic_apex_dirs=$(find_apex_conscrypt_dirs)
-        _ic_pids=$(ns_target_pids)
         _ic_probe=""
         for _ic_pf in "$TEMP_MOUNT"/*; do
             [ -f "$_ic_pf" ] && { _ic_probe="${_ic_pf##*/}"; break; }
         done
 
-        # Clear stale/stacked overlays and bind in current (root) namespace
+        # 2a. Immediately bind in current (root) namespace before scanning child PIDs
         for _ic_ad in $_ic_apex_dirs; do
             unmount_all_local "$_ic_ad"
             # shellcheck disable=SC2086
@@ -849,40 +882,57 @@ inject_certs() {
             fi
         done
 
-        # Single-pass unmount-stale + bind in each unique target mount namespace
         if [ -n "$CMD_NSENTER" ]; then
             _ic_self_ns=$(readlink "$PROC_DIR/self/ns/mnt" 2>/dev/null)
-            for _ic_p in $_ic_pids; do
+            _ic_done_ns=" "
+            [ -n "$_ic_self_ns" ] && _ic_done_ns=" $_ic_self_ns "
+
+            # 2b. Bind init (1) and true zygotes FIRST so all future app forks inherit /apex
+            # shellcheck disable=SC2046
+            _ic_core_pids=$(ns_unique 1 $(zygote_pids))
+            for _ic_p in $_ic_core_pids; do
                 _ic_p_ns=$(readlink "$PROC_DIR/$_ic_p/ns/mnt" 2>/dev/null)
-                if [ -n "$_ic_self_ns" ] && [ "$_ic_p_ns" = "$_ic_self_ns" ]; then
+                case "$_ic_done_ns" in
+                    *" $_ic_p_ns "*)
+                        _ic_ns_ok=$((_ic_ns_ok + 1))
+                        continue
+                        ;;
+                esac
+                if _bind_apex_in_ns "$_ic_p" "$TEMP_MOUNT" "$SYS_CERT_DIR" "$_ic_probe" "$_ic_apex_dirs"; then
                     _ic_ns_ok=$((_ic_ns_ok + 1))
-                    continue
-                fi
-                # Verify $TEMP_MOUNT is visible in target ns, else fall back to $SYS_CERT_DIR
-                # shellcheck disable=SC2086
-                if $CMD_NSENTER --mount="$PROC_DIR/$_ic_p/ns/mnt" -- /system/bin/sh -c '
-                    src="$1"; alt="$2"; probe="$3"; shift 3
-                    if [ ! -f "$src/$probe" ]; then
-                        [ -f "$alt/$probe" ] && src="$alt" || exit 1
-                    fi
-                    for d in "$@"; do
-                        [ -d "$d" ] || continue
-                        i=0
-                        while [ "$i" -lt 8 ] && grep -q " $d " /proc/self/mountinfo 2>/dev/null; do
-                            grep " $d " /proc/self/mountinfo 2>/dev/null | grep -q " - tmpfs " || break
-                            /system/bin/umount "$d" 2>/dev/null || umount "$d" 2>/dev/null || /system/bin/umount -l "$d" 2>/dev/null || umount -l "$d" 2>/dev/null || break
-                            i=$((i + 1))
-                        done
-                        /system/bin/mount --bind "$src" "$d" 2>/dev/null || mount --bind "$src" "$d" 2>/dev/null || exit 1
-                    done
-                    exit 0
-                ' atuc "$TEMP_MOUNT" "$SYS_CERT_DIR" "$_ic_probe" $_ic_apex_dirs 2>/dev/null; then
-                    _ic_ns_ok=$((_ic_ns_ok + 1))
+                    [ -n "$_ic_p_ns" ] && _ic_done_ns="$_ic_done_ns$_ic_p_ns "
                 else
                     _ic_ns_fail=$((_ic_ns_fail + 1))
                 fi
             done
-            log "Namespace inject complete: ok=$_ic_ns_ok fail=$_ic_ns_fail"
+
+            # 2c. Pass 1: bind all currently running child namespaces
+            _ic_pids=$(ns_target_pids)
+            for _ic_p in $_ic_pids; do
+                _ic_p_ns=$(readlink "$PROC_DIR/$_ic_p/ns/mnt" 2>/dev/null)
+                case "$_ic_done_ns" in
+                    *" $_ic_p_ns "*) continue ;;
+                esac
+                if _bind_apex_in_ns "$_ic_p" "$TEMP_MOUNT" "$SYS_CERT_DIR" "$_ic_probe" "$_ic_apex_dirs"; then
+                    _ic_ns_ok=$((_ic_ns_ok + 1))
+                    [ -n "$_ic_p_ns" ] && _ic_done_ns="$_ic_done_ns$_ic_p_ns "
+                else
+                    _ic_ns_fail=$((_ic_ns_fail + 1))
+                fi
+            done
+
+            # 2d. Pass 2 (catch-up sweep): catch any app forked during 2a-2b before zygote was bound
+            _ic_sweep_pids=$(ns_target_pids)
+            for _ic_p in $_ic_sweep_pids; do
+                is_tmpfs_mounted_at "$_ic_p" "$APEX_CERT_DIR" && continue
+                if _bind_apex_in_ns "$_ic_p" "$TEMP_MOUNT" "$SYS_CERT_DIR" "$_ic_probe" "$_ic_apex_dirs"; then
+                    _ic_ns_ok=$((_ic_ns_ok + 1))
+                    _ic_sweep_ok=$((_ic_sweep_ok + 1))
+                else
+                    _ic_ns_fail=$((_ic_ns_fail + 1))
+                fi
+            done
+            log "Namespace inject complete: ok=$_ic_ns_ok fail=$_ic_ns_fail sweep=$_ic_sweep_ok"
         else
             log "WARN: nsenter unavailable; skipping namespace injection"
         fi
@@ -908,7 +958,33 @@ inject_certs() {
 
     log "Inject finished: sys=$_ic_sys_n apex=$_ic_apex_n user=${LAST_USER_CERT_COUNT:-0}"
     lock_release "$LOCK_DIR/inject.lock"
-    unset _ic_ctx _ic_kind _ic_f _ic_chk _ic_ns_ok _ic_ns_fail _ic_apex_dirs _ic_pids _ic_probe _ic_pf _ic_ad _ic_p _ic_need _ic_sys_n _ic_apex_n
+    unset _ic_ctx _ic_kind _ic_f _ic_chk _ic_ns_ok _ic_ns_fail _ic_sweep_ok _ic_apex_dirs _ic_core_pids _ic_pids _ic_sweep_pids _ic_probe _ic_pf _ic_ad _ic_p _ic_p_ns _ic_self_ns _ic_done_ns _ic_sys_n _ic_apex_n
+    return 0
+}
+
+# Heal any existing target namespace missing the live /apex tmpfs mount (no full remount)
+reconcile_missing_apex_mounts() {
+    has_apex_conscrypt || return 0
+    [ -n "$CMD_NSENTER" ] || return 0
+    is_tmpfs_mounted_at self "$SYS_CERT_DIR" || return 0
+
+    _rm_dirs=$(find_apex_conscrypt_dirs)
+    _rm_probe=""
+    for _rm_pf in "$SYS_CERT_DIR"/*; do
+        [ -f "$_rm_pf" ] && { _rm_probe="${_rm_pf##*/}"; break; }
+    done
+    _rm_healed=0
+    _rm_pids=$(ns_target_pids)
+    for _rm_p in $_rm_pids; do
+        is_tmpfs_mounted_at "$_rm_p" "$APEX_CERT_DIR" && continue
+        if _bind_apex_in_ns "$_rm_p" "$SYS_CERT_DIR" "$APEX_CERT_DIR" "$_rm_probe" "$_rm_dirs"; then
+            _rm_healed=$((_rm_healed + 1))
+        fi
+    done
+    if [ "$_rm_healed" -gt 0 ]; then
+        log "Reconciled $_rm_healed namespace(s) missing Conscrypt APEX mount"
+    fi
+    unset _rm_dirs _rm_probe _rm_pf _rm_healed _rm_pids _rm_p
     return 0
 }
 
@@ -950,9 +1026,19 @@ sync_live_store() {
     done
 
     apply_files_attrs "$_sl_target" "$_sl_kind" "$_sl_ctx"
-    log "Live sync updated $_sl_target (total=$(count_files "$_sl_target"), user=${LAST_USER_CERT_COUNT:-0})"
+    _sl_sys_n=$(count_files "$SYS_CERT_DIR")
+    _sl_apex_n=0
+    has_apex_conscrypt && _sl_apex_n=$(count_files "$APEX_CERT_DIR")
+    write_stats \
+        "SDK=$SDK" \
+        "SYS_CERTS=$_sl_sys_n" \
+        "APEX_CERTS=$_sl_apex_n" \
+        "USER_CERTS=${LAST_USER_CERT_COUNT:-0}" \
+        "LAST_INJECT=$(date +%s 2>/dev/null || printf '0')"
+    log "Live sync updated $_sl_target (total=$_sl_sys_n, user=${LAST_USER_CERT_COUNT:-0})"
     lock_release "$LOCK_DIR/inject.lock"
-    unset _sl_target _sl_ctx _sl_kind _sl_f _sl_name
+    reconcile_missing_apex_mounts
+    unset _sl_target _sl_ctx _sl_kind _sl_f _sl_name _sl_sys_n _sl_apex_n
     return 0
 }
 

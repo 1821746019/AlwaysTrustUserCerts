@@ -1,3 +1,10 @@
+## v1.4.1
+
+* Fixed boot-time `/apex/com.android.conscrypt/cacerts` namespace race: bind root namespace and `init`/`zygote`/`zygote64` *before* scanning child PIDs (eliminating the multi-second window where early auto-start apps could inherit an unmounted `/apex` namespace), and run a post-mount catch-up sweep across `ns_target_pids` to catch any stragglers forked mid-injection
+* Added `reconcile_missing_apex_mounts` on `--sync` / Action so tapping the module Action immediately heals any existing process missing `/apex` tmpfs without rebooting or force-stopping apps
+* Fixed `inotifyd` Live Sync watcher failing to watch newly created `cacerts-added/` directories (e.g., first-ever user cert installed after boot or new work/clone profile): automatically re-arms `inotifyd` whenever the watched directory set changes
+* Updated `sync_live_store` to refresh module stats after in-place live certificate updates
+
 ## v1.4.0
 
 * Unified `skip_mount` + single-source `tmpfs` architecture supporting Android 7 through Android 17 (Magisk, Kitsune, KernelSU, KernelSU Next, APatch)

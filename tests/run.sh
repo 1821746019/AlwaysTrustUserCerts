@@ -199,6 +199,24 @@ assert_true "lock_acquire recovers stale lock" lock_acquire "$TEST_LOCK" 2
 lock_release "$TEST_LOCK"
 
 # ---------------------------------------------------------------------------
+# 8. service.sh build_inotify_args (detects newly created cacerts-added)
+# ---------------------------------------------------------------------------
+printf '==> build_inotify_args (dynamic watch list)\n'
+ATUC_LIB_ONLY=1
+MODDIR="$REPO_DIR"
+export ATUC_LIB_ONLY MODDIR
+# shellcheck source=service.sh
+. "$REPO_DIR/service.sh"
+MOCK_USER_ROOT="$TMP_ROOT/user_root"
+mkdir -p "$MOCK_USER_ROOT/0"
+USER_CERT_ROOT="$MOCK_USER_ROOT"
+ARGS_BEFORE="$(build_inotify_args)"
+assert_eq "$ARGS_BEFORE" " $MOCK_USER_ROOT/0:nydm" "watches user dir before cacerts-added exists"
+mkdir -p "$MOCK_USER_ROOT/0/cacerts-added"
+ARGS_AFTER="$(build_inotify_args)"
+assert_eq "$ARGS_AFTER" " $MOCK_USER_ROOT/0:nydm $MOCK_USER_ROOT/0/cacerts-added:nwdmyDM" "watch list updates when cacerts-added is created"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"

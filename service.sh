@@ -8,10 +8,12 @@ if [ -z "${ATUC_LIB_ONLY:-}" ] && [ -x /system/bin/sh ] && [ -z "${KSH_VERSION:-
 fi
 export PATH="/system/bin:/system/xbin:/vendor/bin:$PATH"
 
-MODDIR="${0%/*}"
-case "$MODDIR" in
-    ''|"$0") MODDIR="/data/adb/modules/trustusercerts" ;;
-esac
+if [ -z "${ATUC_LIB_ONLY:-}" ] || [ -z "${MODDIR:-}" ]; then
+    MODDIR="${0%/*}"
+    case "$MODDIR" in
+        ''|"$0") MODDIR="/data/adb/modules/trustusercerts" ;;
+    esac
+fi
 
 # shellcheck disable=SC1091
 . "$MODDIR/sh/common.sh"
@@ -33,16 +35,26 @@ stop_watcher() {
     unset _sw_pid _sw_ipid
 }
 
-start_inotifyd() {
-    _si_args=""
-    for _si_u in "$USER_CERT_ROOT"/*; do
-        [ -d "$_si_u" ] || continue
-        _si_args="$_si_args $_si_u:nydm"
-        [ -d "$_si_u/cacerts-added" ] && _si_args="$_si_args $_si_u/cacerts-added:nwdmyDM"
+build_inotify_args() {
+    _bi_args=""
+    for _bi_u in "$USER_CERT_ROOT"/*; do
+        [ -d "$_bi_u" ] || continue
+        _bi_args="$_bi_args $_bi_u:nydm"
+        [ -d "$_bi_u/cacerts-added" ] && _bi_args="$_bi_args $_bi_u/cacerts-added:nwdmyDM"
     done
-    [ -n "$_si_args" ] || return 1
+    printf '%s' "$_bi_args"
+    unset _bi_args _bi_u
+}
+
+start_inotifyd() {
+    if [ -n "${EV_PID:-}" ] && pid_alive "$EV_PID"; then
+        kill "$EV_PID" 2>/dev/null
+        sleep 1
+    fi
+    _SI_LAST_ARGS=$(build_inotify_args)
+    [ -n "$_SI_LAST_ARGS" ] || return 1
     # shellcheck disable=SC2086
-    "$BUSYBOX" inotifyd - $_si_args >&3 2>/dev/null &
+    "$BUSYBOX" inotifyd - $_SI_LAST_ARGS >&3 2>/dev/null &
     EV_PID=$!
     printf '%s\n' "$EV_PID" >"$INOTIFYD_PID_FILE" 2>/dev/null
     sleep 1
@@ -72,15 +84,18 @@ watcher_loop() {
                         done
                         log "User cert directory change detected; syncing"
                         sync_live_store
-                        # Re-arm inotifyd in case cacerts-added was newly created
-                        if ! pid_alive "$EV_PID"; then
+                        # Re-arm inotifyd if cacerts-added or a new user profile was created, or if inotifyd died
+                        _wl_cur_args=$(build_inotify_args)
+                        if [ "$_wl_cur_args" != "${_SI_LAST_ARGS:-}" ] || ! pid_alive "$EV_PID"; then
+                            log "Re-arming inotifyd for updated user cert directories"
                             start_inotifyd || break
                         fi
                     else
                         # Periodic health check (60s): reconcile zygote if restarted
                         reconcile_zygote_mounts
-                        if ! pid_alive "$EV_PID"; then
-                            log "WARN: inotifyd exited; restarting"
+                        _wl_cur_args=$(build_inotify_args)
+                        if [ "$_wl_cur_args" != "${_SI_LAST_ARGS:-}" ] || ! pid_alive "$EV_PID"; then
+                            log "WARN: inotifyd needs restart (exited or watch list changed)"
                             start_inotifyd || break
                         fi
                     fi
