@@ -1,0 +1,141 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release using version from module.prop"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint, Test & Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check ShellCheck availability
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version
+
+      - name: Run ShellCheck
+        run: |
+          shellcheck -s sh -e SC3043 \
+            sh/common.sh \
+            post-fs-data.sh \
+            service.sh \
+            customize.sh \
+            action.sh \
+            uninstall.sh \
+            tests/run.sh
+
+      - name: Run shell syntax checks (dash & bash)
+        run: |
+          for f in sh/common.sh post-fs-data.sh service.sh customize.sh action.sh uninstall.sh tests/run.sh META-INF/com/google/android/update-binary; do
+            dash -n "$f"
+            bash -n "$f"
+          done
+
+      - name: Validate update.json and module.prop consistency
+        run: |
+          python3 - <<'EOF'
+          import json, pathlib, sys
+
+          props = {}
+          for line in pathlib.Path("module.prop").read_text(encoding="utf-8").splitlines():
+              if "=" in line and not line.strip().startswith("#"):
+                  k, v = line.split("=", 1)
+                  props[k.strip()] = v.strip()
+
+          upd = json.loads(pathlib.Path("update.json").read_text(encoding="utf-8"))
+          assert upd["version"] == props["version"], f"version mismatch: {upd['version']} != {props['version']}"
+          assert str(upd["versionCode"]) == str(props["versionCode"]), "versionCode mismatch"
+          assert f"AlwaysTrustUserCerts_{props['version']}.zip" in upd["zipUrl"], "zipUrl mismatch"
+          print(f"Metadata OK: {props['id']} {props['version']} ({props['versionCode']})")
+          EOF
+
+      - name: Run unit tests
+        run: sh tests/run.sh
+
+      - name: Build & verify module ZIP
+        run: |
+          python3 scripts/package.py --output-dir dist
+          ls -la dist
+          unzip -l dist/AlwaysTrustUserCerts_*.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlwaysTrustUserCerts-module
+          path: dist/*
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build module ZIP
+        run: python3 scripts/package.py --output-dir dist
+
+      - name: Prepare release tag and notes
+        id: meta
+        run: |
+          PROP_VER="$(sed -n 's/^version=//p' module.prop | head -n 1)"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [ "$TAG" != "$PROP_VER" ]; then
+              echo "ERROR: Tag ($TAG) does not match module.prop version ($PROP_VER)" >&2
+              exit 1
+            fi
+          else
+            TAG="$PROP_VER"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          python3 - "$TAG" <<'EOF' > release_notes.md
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## {re.escape(tag)}\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+          if m:
+              print(f"## AlwaysTrustUserCerts {tag}\n")
+              print(m.group(1).strip())
+          else:
+              print(f"Release {tag}")
+          EOF
+          cat release_notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ZIP_FILE="dist/AlwaysTrustUserCerts_${TAG}.zip"
+          SHA_FILE="dist/AlwaysTrustUserCerts_${TAG}.zip.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_FILE" "$SHA_FILE" --clobber
+            gh release edit "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" "$ZIP_FILE" "$SHA_FILE" \
+              --title "AlwaysTrustUserCerts ${TAG}" \
+              --notes-file release_notes.md
+          fi
