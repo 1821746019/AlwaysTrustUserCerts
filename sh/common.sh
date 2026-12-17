@@ -472,32 +472,49 @@ count_mounts_at() {
 # True app zygotes ONLY: PPid == 1, Uid == 0, argv[0] in {zygote, zygote64}.
 # Fixes ColorOS/HyperOS where comm is "main" (pgrep misses it) AND pidof zygote64
 # falsely returns regular apps (e.g. m.heytap.market with PPid=zygote, Uid!=0).
-zygote_pids() {
-    for _zp_dir in "$PROC_DIR"/[0-9]*; do
-        [ -r "$_zp_dir/cmdline" ] && [ -r "$_zp_dir/status" ] || continue
-        _zp_cmd=$(tr '\000' '\n' <"$_zp_dir/cmdline" 2>/dev/null | head -n 1 | tr -d ' \r\n')
-        case "$_zp_cmd" in
-            zygote|zygote64) ;;
-            *) continue ;;
+_zygote_check_dir() {
+    _zc_dir="$1"
+    [ -r "$_zc_dir/cmdline" ] && [ -r "$_zc_dir/status" ] || return 1
+    _zc_cmd=$(tr '\000' '\n' <"$_zc_dir/cmdline" 2>/dev/null | head -n 1 | tr -d ' \r\n')
+    case "$_zc_cmd" in
+        zygote|zygote64) ;;
+        *) return 1 ;;
+    esac
+    _zc_ppid=""
+    _zc_uid=""
+    while IFS= read -r _zc_line; do
+        case "$_zc_line" in
+            PPid:*)
+                _zc_ppid=$(printf '%s' "${_zc_line#PPid:}" | tr -d ' \t\r')
+                ;;
+            Uid:*)
+                _zc_uid=$(printf '%s' "${_zc_line#Uid:}" | tr '\t' ' ' | sed 's/^ *//;s/ .*//')
+                ;;
         esac
-        _zp_ppid=""
-        _zp_uid=""
-        while IFS= read -r _zp_line; do
-            case "$_zp_line" in
-                PPid:*)
-                    _zp_ppid=$(printf '%s' "${_zp_line#PPid:}" | tr -d ' \t\r')
-                    ;;
-                Uid:*)
-                    _zp_uid=$(printf '%s' "${_zp_line#Uid:}" | tr '\t' ' ' | sed 's/^ *//;s/ .*//')
-                    ;;
-            esac
-            [ -n "$_zp_ppid" ] && [ -n "$_zp_uid" ] && break
-        done <"$_zp_dir/status"
-        if [ "$_zp_ppid" = "1" ] && [ "$_zp_uid" = "0" ]; then
-            printf '%s\n' "${_zp_dir##*/}"
-        fi
-    done
-    unset _zp_dir _zp_cmd _zp_ppid _zp_uid _zp_line
+        [ -n "$_zc_ppid" ] && [ -n "$_zc_uid" ] && break
+    done <"$_zc_dir/status"
+    [ "$_zc_ppid" = "1" ] && [ "$_zc_uid" = "0" ]
+}
+
+zygote_pids() {
+    _zp_found=0
+    if [ "$PROC_DIR" = "/proc" ] && command -v pidof >/dev/null 2>&1; then
+        _zp_cands=$(pidof zygote zygote64 2>/dev/null)
+        for _zp_p in $_zp_cands; do
+            if _zygote_check_dir "$PROC_DIR/$_zp_p"; then
+                printf '%s\n' "$_zp_p"
+                _zp_found=1
+            fi
+        done
+    fi
+    if [ "$_zp_found" -eq 0 ]; then
+        for _zp_dir in "$PROC_DIR"/[0-9]*; do
+            if _zygote_check_dir "$_zp_dir"; then
+                printf '%s\n' "${_zp_dir##*/}"
+            fi
+        done
+    fi
+    unset _zp_found _zp_cands _zp_p _zp_dir _zc_dir _zc_cmd _zc_ppid _zc_uid _zc_line
 }
 
 # Deduplicate PIDs by /proc/<pid>/ns/mnt inode, preserving input order
@@ -769,15 +786,17 @@ inject_certs() {
         return 1
     fi
 
-    for _ic_f in "$STAGE_DIR"/*; do
-        [ -f "$_ic_f" ] || continue
-        if ! cp -f "$_ic_f" "$TEMP_MOUNT/"; then
-            log "ERROR: Failed to copy ${_ic_f##*/} into $TEMP_MOUNT"
-            release_temp_mount
-            lock_release "$LOCK_DIR/inject.lock"
-            return 1
-        fi
-    done
+    if ! cp -f "$STAGE_DIR"/* "$TEMP_MOUNT/" 2>/dev/null; then
+        for _ic_f in "$STAGE_DIR"/*; do
+            [ -f "$_ic_f" ] || continue
+            if ! cp -f "$_ic_f" "$TEMP_MOUNT/"; then
+                log "ERROR: Failed to copy ${_ic_f##*/} into $TEMP_MOUNT"
+                release_temp_mount
+                lock_release "$LOCK_DIR/inject.lock"
+                return 1
+            fi
+        done
+    fi
 
     if ! apply_files_attrs "$TEMP_MOUNT" "$_ic_kind" "$_ic_ctx"; then
         log "ERROR: Failed to apply file attrs/SELinux context on $TEMP_MOUNT"
@@ -819,16 +838,9 @@ inject_certs() {
             [ -f "$_ic_pf" ] && { _ic_probe="${_ic_pf##*/}"; break; }
         done
 
-        # Clear stale/stacked overlays first
+        # Clear stale/stacked overlays and bind in current (root) namespace
         for _ic_ad in $_ic_apex_dirs; do
             unmount_all_local "$_ic_ad"
-            for _ic_p in $_ic_pids; do
-                unmount_dir_in_ns "$_ic_p" "$_ic_ad"
-            done
-        done
-
-        # Bind in current namespace
-        for _ic_ad in $_ic_apex_dirs; do
             # shellcheck disable=SC2086
             if $CMD_MOUNT --bind "$TEMP_MOUNT" "$_ic_ad" 2>/dev/null; then
                 log "Bound $_ic_ad"
@@ -837,17 +849,12 @@ inject_certs() {
             fi
         done
 
-        # Inject into each unique target mount namespace
+        # Single-pass unmount-stale + bind in each unique target mount namespace
         if [ -n "$CMD_NSENTER" ]; then
+            _ic_self_ns=$(readlink "$PROC_DIR/self/ns/mnt" 2>/dev/null)
             for _ic_p in $_ic_pids; do
-                _ic_need=0
-                for _ic_ad in $_ic_apex_dirs; do
-                    if ! is_tmpfs_mounted_at "$_ic_p" "$_ic_ad"; then
-                        _ic_need=1
-                        break
-                    fi
-                done
-                if [ "$_ic_need" -eq 0 ]; then
+                _ic_p_ns=$(readlink "$PROC_DIR/$_ic_p/ns/mnt" 2>/dev/null)
+                if [ -n "$_ic_self_ns" ] && [ "$_ic_p_ns" = "$_ic_self_ns" ]; then
                     _ic_ns_ok=$((_ic_ns_ok + 1))
                     continue
                 fi
@@ -860,6 +867,12 @@ inject_certs() {
                     fi
                     for d in "$@"; do
                         [ -d "$d" ] || continue
+                        i=0
+                        while [ "$i" -lt 8 ] && grep -q " $d " /proc/self/mountinfo 2>/dev/null; do
+                            grep " $d " /proc/self/mountinfo 2>/dev/null | grep -q " - tmpfs " || break
+                            /system/bin/umount "$d" 2>/dev/null || umount "$d" 2>/dev/null || /system/bin/umount -l "$d" 2>/dev/null || umount -l "$d" 2>/dev/null || break
+                            i=$((i + 1))
+                        done
                         /system/bin/mount --bind "$src" "$d" 2>/dev/null || mount --bind "$src" "$d" 2>/dev/null || exit 1
                     done
                     exit 0
@@ -868,13 +881,6 @@ inject_certs() {
                 else
                     _ic_ns_fail=$((_ic_ns_fail + 1))
                 fi
-            done
-
-            # Trim any mounts stacked by shared/slave propagation
-            for _ic_ad in $_ic_apex_dirs; do
-                for _ic_p in $_ic_pids; do
-                    trim_stacked_mounts_in_ns "$_ic_p" "$_ic_ad"
-                done
             done
             log "Namespace inject complete: ok=$_ic_ns_ok fail=$_ic_ns_fail"
         else
