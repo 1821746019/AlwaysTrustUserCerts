@@ -74,21 +74,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-STATE_DIR="$TMP_ROOT/state"
-LOG_FILE="$STATE_DIR/test.log"
-FAIL_COUNT_FILE="$STATE_DIR/fail_count"
-LOCK_DIR="$STATE_DIR/lock"
-export STATE_DIR LOG_FILE FAIL_COUNT_FILE LOCK_DIR
+ATUC_DATA_DIR="$TMP_ROOT/state"
+export ATUC_DATA_DIR
+mkdir -p "$ATUC_DATA_DIR"
 
 # shellcheck source=sh/common.sh
 . "$REPO_DIR/sh/common.sh"
-
-# Override paths to test sandbox
-STATE_DIR="$TMP_ROOT/state"
-LOG_FILE="$STATE_DIR/test.log"
-FAIL_COUNT_FILE="$STATE_DIR/fail_count"
-LOCK_DIR="$STATE_DIR/lock"
-mkdir -p "$STATE_DIR"
 
 # ---------------------------------------------------------------------------
 # 3. count_files
