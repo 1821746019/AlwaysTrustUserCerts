@@ -80,7 +80,7 @@ FAIL_COUNT_FILE="$STATE_DIR/fail_count"
 LOCK_DIR="$STATE_DIR/lock"
 export STATE_DIR LOG_FILE FAIL_COUNT_FILE LOCK_DIR
 
-# shellcheck source=../sh/common.sh
+# shellcheck source=sh/common.sh
 . "$REPO_DIR/sh/common.sh"
 
 # Override paths to test sandbox
