@@ -149,9 +149,11 @@ print_status() {
     printf 'SDK=%s\n' "$SDK"
     printf 'CONSCRYPT_APEX=%s\n' "$(has_apex_conscrypt && printf yes || printf no)"
     printf 'SYS_CERTS=%s\n' "$_ps_sys"
+    # shellcheck disable=SC2012
     printf 'SYS_CTX=%s\n' "$(ls -Zd "$SYS_CERT_DIR" 2>/dev/null | sed 's/ .*//')"
     printf 'APEX_CERTS=%s\n' "$_ps_apex"
     if has_apex_conscrypt; then
+        # shellcheck disable=SC2012
         printf 'APEX_CTX=%s\n' "$(ls -Zd "$APEX_CERT_DIR" 2>/dev/null | sed 's/ .*//')"
     fi
     printf 'USER_CERTS=%s\n' "$_ps_user"

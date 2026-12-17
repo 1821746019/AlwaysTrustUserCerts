@@ -1,6 +1,7 @@
 #!/system/bin/sh
-# shellcheck shell=sh
+# shellcheck shell=sh disable=SC2034,SC2016,SC2012
 # Shared runtime library for AlwaysTrustUserCerts.
+# SC2034: variables consumed by sourcing scripts; SC2016: awk/nsenter single-quoted programs; SC2012: ls -Zd for SELinux context.
 # Strictly POSIX sh (compatible with Android mksh, busybox ash, dash).
 
 MODULE_ID="trustusercerts"

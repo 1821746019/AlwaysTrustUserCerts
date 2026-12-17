@@ -2,6 +2,7 @@
 # shellcheck shell=sh
 # Magisk / KernelSU / APatch installer customization script
 
+# shellcheck disable=SC2034
 SKIPUNZIP=0
 
 DATA_DIR="/data/adb/trustusercerts"
