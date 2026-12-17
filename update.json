@@ -1,7 +1,6 @@
 {
-    "version": "v1.3",
-    "versionCode": 45,
-    "zipUrl": "https://github.com/NVISOsecurity/AlwaysTrustUserCerts/releases/download/v1.3/AlwaysTrustUserCerts_v1.3.zip",
-    "changelog": "https://raw.githubusercontent.com/NVISOsecurity/AlwaysTrustUserCerts/master/CHANGELOG.md"
+    "version": "v1.4.0",
+    "versionCode": 46,
+    "zipUrl": "https://github.com/1821746019/AlwaysTrustUserCerts/releases/download/v1.4.0/AlwaysTrustUserCerts_v1.4.0.zip",
+    "changelog": "https://raw.githubusercontent.com/1821746019/AlwaysTrustUserCerts/master/CHANGELOG.md"
 }
-

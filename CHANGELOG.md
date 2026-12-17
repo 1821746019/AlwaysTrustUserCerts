@@ -1,3 +1,14 @@
+## v1.4.0
+
+* Unified `skip_mount` + single-source `tmpfs` architecture supporting Android 7 through Android 17 (Magisk, Kitsune, KernelSU, KernelSU Next, APatch)
+* Fixed Android 15/16 soft bootloop (`#45`, `#55`): relabel `tmpfs` mount directory to `u:object_r:system_security_cacerts_file:s0` *before* populating certificates, verify non-`tmpfs` SELinux context under Enforcing, enforce minimum cert count guard, and add 3-strike bootloop protection
+* Fixed `/apex/com.android.conscrypt` vs `/system/etc/security/cacerts` desync (`#47`, `#51`, `#52`): bind the exact same verified `tmpfs` to both `/system/etc/security/cacerts` and all active `/apex/com.android.conscrypt` / `@<version>` paths
+* Fixed ColorOS / OxygenOS / RealmeUI / HyperOS failures (`#43`, `#48`, `#49`): removed `fold` dependency (uses `base64 -w 64` with `awk` fallback), strict `PPid==1 && Uid==0` zygote detection to ignore OEM app processes spoofed as `zygote64`, safe glob/symlink handling, and namespace-deduplicated `nsenter` injection
+* Fixed ZygiskNext / LSPosed / KernelSU Next mount isolation (`#46`): decoupled certificate store from module Magic Mount directory and added periodic zygote mount reconciliation in `service.sh`
+* Added Android 17 (API 37) forward compatibility (`#56`): zero static `apex/` directories in ZIP (avoids `apexd-failed`), dynamic `@<version>` APEX discovery, and documentation for Android 17 mandatory Certificate Transparency (CT)
+* Added real-time `inotifyd` + polling certificate watcher in `service.sh`, manual sync via `action.sh`, conflict detection in `customize.sh` (e.g., `MoveCertificate`), and clean state cleanup in `uninstall.sh`
+* Added automated CI testing (`shellcheck`, unit test suite) and deterministic GitHub Release packaging
+
 ## v1.3
 
 * Fixed bug on A14
